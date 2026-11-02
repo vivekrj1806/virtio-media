@@ -296,7 +296,7 @@ pub struct FfmpegDecoderSession {
     input_format: (OutputFormat, AvCodec),
     /// Output format currently exposed to the client.
     output_format: CaptureFormat,
-    /// Coded size set for CAPTURE buffers. Can be larger than the one reported in `stream_params`.
+    /// Coded size set for CAPTURE buffers, synced with `stream_params.coded_size`.
     coded_size: (u32, u32),
     /// TODO: actually we should be able to change the stream's coded size by setting the OUTPUT
     /// resolution. This would adjust the CAPTURE resolution too, and trigger a DRC event if the
@@ -460,12 +460,7 @@ impl FfmpegDecoderSession {
                     );
                     self.stream_params.coded_size = new_coded_size;
                     self.stream_params.visible_rect = new_visible_rect;
-                    // Reset adjustable coded size if the new stream cannot fit into the current
-                    // buffers.
-                    if new_coded_size.0 > self.coded_size.0 || new_coded_size.1 > self.coded_size.1
-                    {
-                        self.coded_size = new_coded_size;
-                    }
+                    self.coded_size = new_coded_size;
 
                     context.update_converter(self.output_format)?;
 
@@ -723,6 +718,11 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
         self.available_output_frames
             .push_back(AvailableOutputFrame { index, planes });
 
+        // Once the CAPTURE buffer has been accepted into `available_output_frames`, do not fail
+        // QBUF if asynchronous decode progression reports an error — log and return Ok(()).
+        if let Err(e) = self.try_decode() {
+            log::warn!("while outputting buffered frame: {:#}", e);
+        }
         Ok(())
     }
 

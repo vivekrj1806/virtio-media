@@ -296,11 +296,12 @@ pub struct FfmpegDecoderSession {
     input_format: (OutputFormat, AvCodec),
     /// Output format currently exposed to the client.
     output_format: CaptureFormat,
-    /// Coded size set for CAPTURE buffers. Can be larger than the one reported in `stream_params`.
+    /// Coded size set for CAPTURE buffers, synced with `stream_params.coded_size`.
     coded_size: (u32, u32),
-    /// TODO: actually we should be able to change the stream's coded size by setting the OUTPUT
-    /// resolution. This would adjust the CAPTURE resolution too, and trigger a DRC event if the
-    /// format is not large enough when the next input buffer is submitted.
+    /// Current stream parameters.
+    ///
+    /// TODO: allow `S_FMT(OUTPUT)` to set the initial coded size before decoding starts;
+    /// CAPTURE now always tracks `stream_params.coded_size` on DRC.
     stream_params: StreamParams,
 
     /// Initialize once the input codec has been determined.
@@ -458,16 +459,11 @@ impl FfmpegDecoderSession {
                         self.stream_params.coded_size,
                         new_coded_size
                     );
+                    context.update_converter(self.output_format)?;
+
                     self.stream_params.coded_size = new_coded_size;
                     self.stream_params.visible_rect = new_visible_rect;
-                    // Reset adjustable coded size if the new stream cannot fit into the current
-                    // buffers.
-                    if new_coded_size.0 > self.coded_size.0 || new_coded_size.1 > self.coded_size.1
-                    {
-                        self.coded_size = new_coded_size;
-                    }
-
-                    context.update_converter(self.output_format)?;
+                    self.coded_size = new_coded_size;
 
                     // TODO: change decoding state to awaiting buffers and reject output buffers
                     // until the format has been confirmed somehow? IOW we need the decoder to

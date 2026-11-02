@@ -460,12 +460,7 @@ impl FfmpegDecoderSession {
                     );
                     self.stream_params.coded_size = new_coded_size;
                     self.stream_params.visible_rect = new_visible_rect;
-                    // Reset adjustable coded size if the new stream cannot fit into the current
-                    // buffers.
-                    if new_coded_size.0 > self.coded_size.0 || new_coded_size.1 > self.coded_size.1
-                    {
-                        self.coded_size = new_coded_size;
-                    }
+                    self.coded_size = new_coded_size;
 
                     context.update_converter(self.output_format)?;
 
@@ -723,7 +718,10 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
         self.available_output_frames
             .push_back(AvailableOutputFrame { index, planes });
 
-        Ok(())
+        self.try_decode().map_err(|e| {
+            log::warn!("while outputting buffered frame: {:#}", e);
+            libc::EINVAL
+        })
     }
 
     fn drain(&mut self) -> IoctlResult<()> {

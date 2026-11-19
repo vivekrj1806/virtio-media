@@ -300,6 +300,29 @@ impl VideoDecoderStreamingState {
                 }
         )
     }
+
+    fn is_queue_streaming(&self, direction: QueueDirection) -> bool {
+        match direction {
+            QueueDirection::Output => matches!(
+                self,
+                Self::Running
+                    | Self::Paused
+                    | Self::Stopped {
+                        input_streaming: true,
+                        ..
+                    }
+            ),
+            QueueDirection::Capture => matches!(
+                self,
+                Self::Running
+                    | Self::Paused
+                    | Self::Stopped {
+                        output_streaming: true,
+                        ..
+                    }
+            ),
+        }
+    }
 }
 
 /// Management of the crop rectangle.
@@ -536,6 +559,17 @@ where
             backend,
             event_queue,
             host_mapper: MmapMappingManager::from(host_mapper),
+        }
+    }
+
+    fn unregister_buffer(
+        host_mapper: &mut MmapMappingManager<HM>,
+        buffer: &VideoDecoderBuffer<<B::Session as VideoDecoderBackendSession>::BufferStorage>,
+    ) {
+        if let V4l2PlanesWithBacking::Mmap(planes) = buffer.v4l2_buffer.planes_with_backing_iter() {
+            for plane in planes {
+                host_mapper.unregister_buffer(plane.mem_offset());
+            }
         }
     }
 
@@ -924,60 +958,124 @@ where
         if memory != MemoryType::Mmap {
             return Err(libc::EINVAL);
         }
-        // TODO: fail if streaming?
 
-        let (buffers, count) = match queue {
-            QueueType::VideoOutputMplane => (&mut session.input_buffers, count),
-            QueueType::VideoCaptureMplane => (
-                &mut session.output_buffers,
-                // TODO: no no, we need to reallocate all the buffers if the queue parameters have
-                // changed... especially if the new format won't fit into the old buffers!
-                // count.max(session.backend_session.stream_params().min_output_buffers),
-                count,
-            ),
-            _ => return Err(libc::EINVAL),
+        if !matches!(
+            queue,
+            QueueType::VideoOutputMplane | QueueType::VideoCaptureMplane
+        ) {
+            return Err(libc::EINVAL);
+        }
+
+        if session.state.is_queue_streaming(queue.direction()) {
+            return Err(libc::EBUSY);
+        }
+
+        const VIDEO_MAX_FRAME: u32 = 32;
+        let count = count.min(VIDEO_MAX_FRAME);
+
+        let sizeimage = if count > 0 {
+            Some(
+                session
+                    .backend_session
+                    .current_format(queue.direction())
+                    .planes()
+                    .first()
+                    .ok_or(libc::EINVAL)?
+                    .sizeimage,
+            )
+        } else {
+            None
         };
 
-        if (count as usize) < buffers.len() {
-            for buffer in &buffers[count as usize..] {
-                if let V4l2PlanesWithBacking::Mmap(planes) =
-                    buffer.v4l2_buffer.planes_with_backing_iter()
-                {
-                    for plane in planes {
-                        self.host_mapper.unregister_buffer(plane.mem_offset());
+        let existing_buffers = match queue {
+            QueueType::VideoOutputMplane => &session.input_buffers,
+            QueueType::VideoCaptureMplane => &session.output_buffers,
+            _ => unreachable!(),
+        };
+        // Always reallocate CAPTURE buffers on REQBUFS so backends that track per-buffer
+        // registration state in `BufferStorage` (e.g., `VirtioVideoAdapterBuffer::registered`)
+        // start fresh after `clear_output_buffers()`, even when `sizeimage` is unchanged (such as
+        // 640x480 -> 480x640 or `visible_rect`/`min_num_buffers` updates).
+        let reallocate_all = queue == QueueType::VideoCaptureMplane
+            || sizeimage.is_some_and(|expected_size| {
+                existing_buffers
+                    .iter()
+                    .any(|buffer| *buffer.v4l2_buffer.get_first_plane().length != expected_size)
+            });
+        let existing_len = existing_buffers.len();
+
+        // Allocate any needed new buffers into a temporary Vec before mutating or unregistering
+        // existing buffers, so a mid-loop failure unregisters all newly registered slots without
+        // leaking in `host_mapper` or discarding existing buffers.
+        let alloc_start = if reallocate_all { 0 } else { existing_len };
+        let mut new_buffers = Vec::new();
+        if let Some(sizeimage) = sizeimage {
+            if (count as usize) > alloc_start {
+                new_buffers.reserve((count as usize) - alloc_start);
+                for i in alloc_start..count as usize {
+                    let alloc_res = self
+                        .host_mapper
+                        .register_buffer(None, sizeimage)
+                        .map_err(|_| libc::EINVAL)
+                        .and_then(|mmap_offset| {
+                            VideoDecoderBuffer::new(
+                                queue,
+                                i as u32,
+                                // TODO: only single-planar formats supported.
+                                &[sizeimage as usize],
+                                mmap_offset,
+                            )
+                            .inspect_err(|_| {
+                                self.host_mapper.unregister_buffer(mmap_offset);
+                            })
+                        });
+                    match alloc_res {
+                        Ok(buffer) => new_buffers.push(buffer),
+                        Err(e) => {
+                            for buffer in &new_buffers {
+                                Self::unregister_buffer(&mut self.host_mapper, buffer);
+                            }
+                            return Err(e);
+                        }
                     }
                 }
             }
-            buffers.truncate(count as usize);
-        } else {
-            let sizeimage = session
-                .backend_session
-                .current_format(queue.direction())
-                .planes()
-                .first()
-                .ok_or(libc::EINVAL)?
-                .sizeimage;
-            let new_buffers = (buffers.len()..count as usize)
-                .map(|i| {
-                    let mmap_offset = self
-                        .host_mapper
-                        .register_buffer(None, sizeimage)
-                        .map_err(|_| libc::EINVAL)?;
+        }
 
-                    VideoDecoderBuffer::new(
-                        queue,
-                        i as u32,
-                        // TODO: only single-planar formats supported.
-                        &[sizeimage as usize],
-                        mmap_offset,
-                    )
-                    .inspect_err(|_| {
-                        // TODO: no, we need to unregister all the buffers and restore the
-                        // previous state?
-                        self.host_mapper.unregister_buffer(mmap_offset);
-                    })
-                })
-                .collect::<IoctlResult<Vec<_>>>()?;
+        if queue == QueueType::VideoCaptureMplane {
+            if let Err(e) = session.backend_session.clear_output_buffers() {
+                for buffer in &new_buffers {
+                    Self::unregister_buffer(&mut self.host_mapper, buffer);
+                }
+                return Err(e);
+            }
+            session.pending_output_buffers.clear();
+        }
+
+        let buffers = match queue {
+            QueueType::VideoOutputMplane => &mut session.input_buffers,
+            QueueType::VideoCaptureMplane => &mut session.output_buffers,
+            _ => unreachable!(),
+        };
+
+        if reallocate_all {
+            for buffer in buffers.drain(..) {
+                Self::unregister_buffer(&mut self.host_mapper, &buffer);
+            }
+            buffers.extend(new_buffers);
+        } else {
+            if (count as usize) < buffers.len() {
+                for buffer in buffers.drain(count as usize..) {
+                    Self::unregister_buffer(&mut self.host_mapper, &buffer);
+                }
+            }
+            // The guest resets all buffer states on REQBUFS, so clear stale QUEUED/LAST flags on
+            // any retained buffers.
+            for buffer in buffers.iter_mut() {
+                buffer
+                    .v4l2_buffer
+                    .clear_flags(BufferFlags::QUEUED | BufferFlags::LAST);
+            }
             buffers.extend(new_buffers);
         }
 
@@ -1073,7 +1171,12 @@ where
 
         match queue.direction() {
             QueueDirection::Output => session.state.input_streamon(),
-            QueueDirection::Capture => session.state.output_streamon(),
+            QueueDirection::Capture => {
+                if !session.state.is_queue_streaming(QueueDirection::Capture) {
+                    session.format_change_pending = false;
+                }
+                session.state.output_streamon();
+            }
         }
 
         session
@@ -1099,6 +1202,7 @@ where
                 session.backend_session.clear_output_buffers()?;
                 session.state.output_streamoff();
                 session.pending_output_buffers.clear();
+                session.format_change_pending = false;
 
                 &mut session.output_buffers
             }
@@ -1196,31 +1300,40 @@ where
             return Err(libc::EINVAL);
         }
 
+        // Guard against a multi-planar guest QBUF with `length == 0` (which `V4l2Buffer::try_from`
+        // accepts, causing `get_first_plane()` to panic on `.unwrap()`).
+        let first_plane = buffer.planes_iter().next().ok_or(libc::EINVAL)?;
+
         match buffer.queue().direction() {
             QueueDirection::Output => {
-                // Update buffer state
+                // Validate guest-supplied plane sizes against the allocated buffer length before
+                // mutating buffer state or passing the buffer to the backend.
+                let allocated_len = *host_buffer.v4l2_buffer.get_first_plane().length;
+                let guest_bytesused = *first_plane.bytesused;
+                let data_offset = first_plane.data_offset.copied().unwrap_or(0);
+                if guest_bytesused > allocated_len || data_offset > allocated_len {
+                    return Err(libc::EINVAL);
+                }
+                // V4L2's spec mentions that if `bytesused == 0` then the whole buffer is considered
+                // to be used.
+                let bytes_used = if guest_bytesused == 0 {
+                    allocated_len
+                } else {
+                    guest_bytesused
+                };
+                if data_offset > bytes_used {
+                    return Err(libc::EINVAL);
+                }
+
+                // Update buffer state (preserve allocated `length`).
                 let v4l2_buffer = &mut host_buffer.v4l2_buffer;
                 v4l2_buffer.set_field(BufferField::None);
                 v4l2_buffer.set_timestamp(buffer.timestamp());
-                let first_plane = buffer.get_first_plane();
-                *v4l2_buffer.get_first_plane_mut().bytesused = *first_plane.bytesused;
                 let host_first_plane = v4l2_buffer.get_first_plane_mut();
-                *host_first_plane.length = *first_plane.length;
-                *host_first_plane.bytesused = *first_plane.bytesused;
-                if let Some(data_offset) = host_first_plane.data_offset {
-                    *data_offset = first_plane.data_offset.copied().unwrap_or(0);
+                *host_first_plane.bytesused = bytes_used;
+                if let Some(host_data_offset) = host_first_plane.data_offset {
+                    *host_data_offset = data_offset;
                 }
-
-                let bytes_used = {
-                    let first_plane = host_buffer.v4l2_buffer.get_first_plane();
-                    // V4L2's spec mentions that if `bytes_used == 0` then the whole buffer is considered to be
-                    // used.
-                    if *first_plane.bytesused == 0 {
-                        *first_plane.length
-                    } else {
-                        *first_plane.bytesused
-                    }
-                };
 
                 session.backend_session.decode(
                     &host_buffer.backing,
@@ -1234,16 +1347,22 @@ where
                 Ok(host_buffer.v4l2_buffer.clone())
             }
             QueueDirection::Capture => {
+                // Validate guest-supplied data_offset against allocated length (preserve allocated
+                // `length` rather than trusting guest-supplied `length`).
+                let allocated_len = *host_buffer.v4l2_buffer.get_first_plane().length;
+                let data_offset = first_plane.data_offset.copied().unwrap_or(0);
+                if data_offset > allocated_len {
+                    return Err(libc::EINVAL);
+                }
+
                 // Update buffer state
                 let v4l2_buffer = &mut host_buffer.v4l2_buffer;
                 v4l2_buffer.add_flags(BufferFlags::QUEUED);
                 v4l2_buffer.clear_flags(BufferFlags::LAST);
                 let host_first_plane = v4l2_buffer.get_first_plane_mut();
-                let first_plane = buffer.get_first_plane();
-                *host_first_plane.length = *first_plane.length;
-                *host_first_plane.bytesused = *first_plane.bytesused;
-                if let Some(data_offset) = host_first_plane.data_offset {
-                    *data_offset = first_plane.data_offset.copied().unwrap_or(0);
+                *host_first_plane.bytesused = 0;
+                if let Some(host_data_offset) = host_first_plane.data_offset {
+                    *host_data_offset = data_offset;
                 }
 
                 let res = v4l2_buffer.clone();

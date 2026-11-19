@@ -926,17 +926,60 @@ where
         }
         // TODO: fail if streaming?
 
-        let (buffers, count) = match queue {
-            QueueType::VideoOutputMplane => (&mut session.input_buffers, count),
-            QueueType::VideoCaptureMplane => (
-                &mut session.output_buffers,
-                // TODO: no no, we need to reallocate all the buffers if the queue parameters have
-                // changed... especially if the new format won't fit into the old buffers!
-                // count.max(session.backend_session.stream_params().min_output_buffers),
-                count,
-            ),
-            _ => return Err(libc::EINVAL),
+        if !matches!(
+            queue,
+            QueueType::VideoOutputMplane | QueueType::VideoCaptureMplane
+        ) {
+            return Err(libc::EINVAL);
+        }
+
+        let sizeimage = if count > 0 {
+            Some(
+                session
+                    .backend_session
+                    .current_format(queue.direction())
+                    .planes()
+                    .first()
+                    .ok_or(libc::EINVAL)?
+                    .sizeimage,
+            )
+        } else {
+            None
         };
+
+        let existing_buffers = match queue {
+            QueueType::VideoOutputMplane => &session.input_buffers,
+            QueueType::VideoCaptureMplane => &session.output_buffers,
+            _ => unreachable!(),
+        };
+        let size_changed = sizeimage.is_some_and(|expected_size| {
+            existing_buffers
+                .iter()
+                .any(|buffer| *buffer.v4l2_buffer.get_first_plane().length != expected_size)
+        });
+
+        if queue == QueueType::VideoCaptureMplane && (count == 0 || size_changed) {
+            session.backend_session.clear_output_buffers()?;
+            session.pending_output_buffers.clear();
+        }
+
+        let buffers = match queue {
+            QueueType::VideoOutputMplane => &mut session.input_buffers,
+            QueueType::VideoCaptureMplane => &mut session.output_buffers,
+            _ => unreachable!(),
+        };
+
+        if size_changed {
+            for buffer in buffers.drain(..) {
+                if let V4l2PlanesWithBacking::Mmap(planes) =
+                    buffer.v4l2_buffer.planes_with_backing_iter()
+                {
+                    for plane in planes {
+                        self.host_mapper.unregister_buffer(plane.mem_offset());
+                    }
+                }
+            }
+        }
 
         if (count as usize) < buffers.len() {
             for buffer in &buffers[count as usize..] {
@@ -949,14 +992,12 @@ where
                 }
             }
             buffers.truncate(count as usize);
-        } else {
-            let sizeimage = session
-                .backend_session
-                .current_format(queue.direction())
-                .planes()
-                .first()
-                .ok_or(libc::EINVAL)?
-                .sizeimage;
+            if queue == QueueType::VideoCaptureMplane {
+                session
+                    .pending_output_buffers
+                    .retain(|&idx| (idx as usize) < count as usize);
+            }
+        } else if let Some(sizeimage) = sizeimage {
             let new_buffers = (buffers.len()..count as usize)
                 .map(|i| {
                     let mmap_offset = self

@@ -110,18 +110,23 @@ pub enum OutputFormat {
     HEVC = PixelFormat::from_fourcc(b"HEVC").to_u32(),
 }
 
+const DEFAULT_INPUT_SIZEIMAGE: u32 = 4 * 1024 * 1024;
+const MAX_INPUT_SIZEIMAGE: u32 = 16 * 1024 * 1024;
 const MIN_CODED_DIMENSION: u32 = 2;
 const MAX_CODED_DIMENSION: u32 = 4096;
 
 impl OutputFormat {
-    fn into_v4l2_pix_format(self, coded_size: (u32, u32)) -> bindings::v4l2_pix_format_mplane {
-        // TODO: use `coded_size` to infer a reasonable size?
-        const INPUT_SIZEIMAGE: u32 = 1024 * 1024;
+    fn into_v4l2_pix_format(
+        self,
+        coded_size: (u32, u32),
+        requested_sizeimage: u32,
+    ) -> bindings::v4l2_pix_format_mplane {
+        let sizeimage = requested_sizeimage.clamp(DEFAULT_INPUT_SIZEIMAGE, MAX_INPUT_SIZEIMAGE);
 
         let mut plane_fmt: BufferPlanesFmt = Default::default();
         plane_fmt[0] = bindings::v4l2_plane_pix_format {
             bytesperline: 0,
-            sizeimage: INPUT_SIZEIMAGE,
+            sizeimage,
             reserved: Default::default(),
         };
 
@@ -298,6 +303,8 @@ pub struct FfmpegDecoderSession {
     /// Input format currently exposed to the client. This can be changed until the first buffer is
     /// queued on the OUTPUT queue.
     input_format: (OutputFormat, AvCodec),
+    /// Requested/effective sizeimage for OUTPUT bitstream buffers.
+    input_sizeimage: u32,
     /// Output format currently exposed to the client.
     output_format: CaptureFormat,
     /// Coded size set for CAPTURE buffers. Can be larger than the one reported in `stream_params`.
@@ -822,7 +829,7 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
                 let pix_mp = self
                     .input_format
                     .0
-                    .into_v4l2_pix_format(self.stream_params.coded_size);
+                    .into_v4l2_pix_format(self.stream_params.coded_size, self.input_sizeimage);
 
                 V4l2MplaneFormat::from((direction, pix_mp))
             }
@@ -938,6 +945,7 @@ impl VideoDecoderBackend for FfmpegDecoder {
 
         Ok(FfmpegDecoderSession {
             input_format,
+            input_sizeimage: DEFAULT_INPUT_SIZEIMAGE,
             output_format: SUPPORTED_OUTPUT_FORMATS
                 .iter()
                 .copied()
@@ -1023,8 +1031,14 @@ impl VideoDecoderBackend for FfmpegDecoder {
                 } else {
                     session.stream_params.coded_size
                 };
+                let requested_sizeimage = format
+                    .planes()
+                    .first()
+                    .map(|plane| plane.sizeimage)
+                    .filter(|&size| size > 0)
+                    .unwrap_or(session.input_sizeimage);
 
-                pixelformat.into_v4l2_pix_format(coded_size)
+                pixelformat.into_v4l2_pix_format(coded_size, requested_sizeimage)
             }
             QueueDirection::Capture => {
                 let pixelformat = CaptureFormat::n(format.pixelformat().to_u32())
@@ -1061,6 +1075,12 @@ impl VideoDecoderBackend for FfmpegDecoder {
                     session.stream_params.coded_size = size;
                     session.coded_size = size;
                     session.stream_params.visible_rect = Rect::new(0, 0, size.0, size.1);
+                }
+
+                if let Some(plane) = format.planes().first() {
+                    if plane.sizeimage > 0 {
+                        session.input_sizeimage = plane.sizeimage;
+                    }
                 }
             }
             QueueDirection::Capture => {

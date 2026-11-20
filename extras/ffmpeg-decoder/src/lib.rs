@@ -109,6 +109,16 @@ pub enum OutputFormat {
     HEVC = PixelFormat::from_fourcc(b"HEVC").to_u32(),
 }
 
+const MIN_CODED_DIMENSION: u32 = 2;
+const MAX_CODED_DIMENSION: u32 = 4096;
+
+fn clamp_coded_size(size: (u32, u32)) -> (u32, u32) {
+    (
+        size.0.clamp(MIN_CODED_DIMENSION, MAX_CODED_DIMENSION),
+        size.1.clamp(MIN_CODED_DIMENSION, MAX_CODED_DIMENSION),
+    )
+}
+
 impl OutputFormat {
     fn into_v4l2_pix_format(self, coded_size: (u32, u32)) -> bindings::v4l2_pix_format_mplane {
         // TODO: use `coded_size` to infer a reasonable size?
@@ -350,10 +360,7 @@ pub struct FfmpegDecoderSession {
     output_format: CaptureFormat,
     /// Coded size set for CAPTURE buffers, synced with `stream_params.coded_size`.
     coded_size: (u32, u32),
-    /// Current stream parameters.
-    ///
-    /// TODO: allow `S_FMT(OUTPUT)` to set the initial coded size before decoding starts;
-    /// CAPTURE now always tracks `stream_params.coded_size` on DRC.
+    /// Current stream parameters (initially from `S_FMT(OUTPUT)` or default, updated on DRC).
     stream_params: StreamParams,
 
     /// Initialize once the input codec has been determined.
@@ -361,12 +368,13 @@ pub struct FfmpegDecoderSession {
 
     /// Set once the initial `StreamFormatChanged` event has been emitted for the decoded stream.
     /// Ensures V4L2 clients always receive the initial resolution-change event even when the
-    /// decoded stream matches the initial default `stream_params` (e.g. uncropped `320x240`).
+    /// decoded resolution matches the default `stream_params` or `S_FMT(OUTPUT)` hint.
     initial_format_emitted: bool,
 
     /// Set if `drain()` was requested before any input buffer initialized `context`.
     pending_empty_drain: bool,
-
+    /// Number of CAPTURE buffers currently allocated via `REQBUFS`.
+    num_output_buffers: u32,
     /// FIFO of output frames we can decode into.
     available_output_frames: VecDeque<AvailableOutputFrame>,
 
@@ -429,6 +437,18 @@ enum TryDecodeError {
 }
 
 impl FfmpegDecoderSession {
+    /// Whether `TRY_FMT`/`S_FMT(OUTPUT)` may still update the initial coded size hint.
+    ///
+    /// Once a decoder context has been created, the initial `StreamFormatChanged` event has been
+    /// emitted, or CAPTURE buffers have been allocated/queued, stream dimensions are owned by the
+    /// bitstream and updated via DRC in `try_receive_frame()`.
+    fn can_update_coded_size_hint(&self) -> bool {
+        self.context.is_none()
+            && !self.initial_format_emitted
+            && self.num_output_buffers == 0
+            && self.available_output_frames.is_empty()
+    }
+
     /// Try to run the next input job, if any.
     ///
     /// Returns `true` if the next job has been submitted, `false` if it could not be, either
@@ -945,6 +965,12 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
             _ => {}
         }
     }
+
+    fn buffers_allocated(&mut self, direction: QueueDirection, num_buffers: u32) {
+        if direction == QueueDirection::Capture {
+            self.num_output_buffers = num_buffers;
+        }
+    }
 }
 
 pub struct FfmpegDecoder {
@@ -1031,6 +1057,7 @@ impl VideoDecoderBackend for FfmpegDecoder {
             context: None,
             initial_format_emitted: false,
             pending_empty_drain: false,
+            num_output_buffers: 0,
             coded_size: DEFAULT_CODED_SIZE,
             stream_params: StreamParams {
                 min_output_buffers: 4,
@@ -1076,11 +1103,11 @@ impl VideoDecoderBackend for FfmpegDecoder {
         let _ = CaptureFormat::n(pixel_format)?;
 
         Some(bindings::v4l2_frmsize_stepwise {
-            min_width: 32,
-            max_width: 4096,
+            min_width: MIN_CODED_DIMENSION,
+            max_width: MAX_CODED_DIMENSION,
             step_width: 1,
-            min_height: 32,
-            max_height: 4096,
+            min_height: MIN_CODED_DIMENSION,
+            max_height: MAX_CODED_DIMENSION,
             step_height: 1,
         })
     }
@@ -1096,8 +1123,17 @@ impl VideoDecoderBackend for FfmpegDecoder {
             QueueDirection::Output => {
                 let pixelformat = OutputFormat::n(format.pixelformat().to_u32())
                     .unwrap_or(session.input_format.0);
+                let requested_size = format.size();
+                let coded_size = if session.can_update_coded_size_hint()
+                    && requested_size.0 > 0
+                    && requested_size.1 > 0
+                {
+                    clamp_coded_size(requested_size)
+                } else {
+                    session.stream_params.coded_size
+                };
 
-                pixelformat.into_v4l2_pix_format(session.stream_params.coded_size)
+                pixelformat.into_v4l2_pix_format(coded_size)
             }
             QueueDirection::Capture => {
                 let pixelformat = CaptureFormat::n(format.pixelformat().to_u32())
@@ -1118,16 +1154,26 @@ impl VideoDecoderBackend for FfmpegDecoder {
     ) {
         match direction {
             QueueDirection::Output => {
-                let format = match OutputFormat::n(format.pixelformat().to_u32()) {
+                let output_format = match OutputFormat::n(format.pixelformat().to_u32()) {
                     Some(format) => format,
                     None => return,
                 };
-                let avcodec = match self.codecs.get(&format).copied() {
+                let avcodec = match self.codecs.get(&output_format).copied() {
                     Some(codec) => codec,
                     None => return,
                 };
 
-                session.input_format = (format, avcodec);
+                session.input_format = (output_format, avcodec);
+
+                if session.can_update_coded_size_hint() {
+                    let size = format.size();
+                    if size.0 > 0 && size.1 > 0 {
+                        let size = clamp_coded_size(size);
+                        session.stream_params.coded_size = size;
+                        session.coded_size = size;
+                        session.stream_params.visible_rect = Rect::new(0, 0, size.0, size.1);
+                    }
+                }
             }
             QueueDirection::Capture => {
                 session.output_format = match CaptureFormat::n(format.pixelformat().to_u32()) {

@@ -232,8 +232,11 @@ impl DecodingContext {
         output_format: CaptureFormat,
         coded_size: (u32, u32),
     ) -> Result<Self, NewDecodingContextError> {
+        const DECODER_THREAD_COUNT: u32 = 4;
+
         let av_context = codec.build_decoder().and_then(|mut b| {
             b.set_initial_format(coded_size, AV_PIXEL_FORMAT_YUV420P);
+            b.set_thread_count(DECODER_THREAD_COUNT);
             b.set_apply_cropping(false);
             b.build()
         })?;

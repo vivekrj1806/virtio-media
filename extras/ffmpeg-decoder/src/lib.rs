@@ -47,7 +47,6 @@ use virtio_media::devices::video_decoder::VideoDecoderSession;
 use virtio_media::ioctl::IoctlResult;
 use virtio_media::memfd::MemFdBuffer;
 use virtio_media::memfd::MemFdMapping;
-use virtio_media::v4l2r;
 use virtio_media::v4l2r::bindings;
 use virtio_media::v4l2r::ioctl::V4l2MplaneFormat;
 use virtio_media::v4l2r::PixelFormat;
@@ -238,8 +237,9 @@ impl DecodingContext {
         output_format: CaptureFormat,
         coded_size: (u32, u32),
     ) -> Result<Self, NewDecodingContextError> {
-        let av_context = codec.build_decoder().and_then(|b| {
+        let av_context = codec.build_decoder().and_then(|mut b| {
             b.set_initial_format(coded_size, AV_PIXEL_FORMAT_YUV420P);
+            b.set_apply_cropping(false);
             b.build()
         })?;
 
@@ -358,6 +358,11 @@ pub struct FfmpegDecoderSession {
 
     /// Initialize once the input codec has been determined.
     context: Option<DecodingContext>,
+
+    /// Set once the initial `StreamFormatChanged` event has been emitted for the decoded stream.
+    /// Ensures V4L2 clients always receive the initial resolution-change event even when the
+    /// decoded stream matches the initial default `stream_params` (e.g. uncropped `320x240`).
+    initial_format_emitted: bool,
 
     /// FIFO of output frames we can decode into.
     available_output_frames: VecDeque<AvailableOutputFrame>,
@@ -493,14 +498,15 @@ impl FfmpegDecoderSession {
 
         match context.av_context.try_receive_frame(&mut avframe) {
             Ok(TryReceiveResult::Received) => {
-                // Now check whether the resolution of the stream has changed.
-                let new_coded_size = (avframe.width as u32, avframe.height as u32);
-                // TODO: incorrect! We need to discard these values.
-                let new_visible_rect = v4l2r::Rect::new(
-                    avframe.crop_left as i32,
-                    avframe.crop_top as i32,
-                    (avframe.crop_right - avframe.crop_left) as u32,
-                    (avframe.crop_bottom - avframe.crop_top) as u32,
+                // Now check whether the resolution or visible crop of the stream has changed.
+                let new_coded_size = (avframe.width.max(0) as u32, avframe.height.max(0) as u32);
+                let new_visible_rect = compute_visible_rect(
+                    avframe.width,
+                    avframe.height,
+                    avframe.crop_left,
+                    avframe.crop_top,
+                    avframe.crop_right,
+                    avframe.crop_bottom,
                 );
 
                 // Ensure the SW converter matches the decoded frame's actual size and pixel format
@@ -512,14 +518,18 @@ impl FfmpegDecoderSession {
                     self.output_format,
                 )?;
 
-                if new_coded_size != self.stream_params.coded_size
+                if !self.initial_format_emitted
+                    || new_coded_size != self.stream_params.coded_size
                     || new_visible_rect != self.stream_params.visible_rect
                 {
                     log::info!(
-                        "new resolution detected in stream: {:?} -> {:?}",
+                        "new resolution detected in stream: {:?} -> {:?} (visible {:?} -> {:?})",
                         self.stream_params.coded_size,
-                        new_coded_size
+                        new_coded_size,
+                        self.stream_params.visible_rect,
+                        new_visible_rect
                     );
+                    self.initial_format_emitted = true;
                     self.stream_params.coded_size = new_coded_size;
                     self.stream_params.visible_rect = new_visible_rect;
                     self.coded_size = new_coded_size;
@@ -938,6 +948,7 @@ impl VideoDecoderBackend for FfmpegDecoder {
                 .next()
                 .unwrap_or(CaptureFormat::NV12),
             context: None,
+            initial_format_emitted: false,
             coded_size: DEFAULT_CODED_SIZE,
             stream_params: StreamParams {
                 min_output_buffers: 4,
@@ -1044,4 +1055,26 @@ impl VideoDecoderBackend for FfmpegDecoder {
             }
         }
     }
+}
+
+/// Compute the visible `Rect` from an `AVFrame`'s coded dimensions and edge crop margins.
+///
+/// In FFmpeg's `AVFrame`, `crop_{left,top,right,bottom}` are the number of pixels to discard from
+/// each edge rather than bounding-box coordinates. Negative coded dimensions and over-sized crop
+/// margins are clamped so offsets stay within the frame and width/height saturate at 0.
+fn compute_visible_rect(
+    coded_width: i32,
+    coded_height: i32,
+    crop_left: usize,
+    crop_top: usize,
+    crop_right: usize,
+    crop_bottom: usize,
+) -> Rect {
+    let coded_width = coded_width.max(0) as usize;
+    let coded_height = coded_height.max(0) as usize;
+    let left = crop_left.min(coded_width);
+    let top = crop_top.min(coded_height);
+    let width = coded_width.saturating_sub(left.saturating_add(crop_right)) as u32;
+    let height = coded_height.saturating_sub(top.saturating_add(crop_bottom)) as u32;
+    Rect::new(left as i32, top as i32, width, height)
 }

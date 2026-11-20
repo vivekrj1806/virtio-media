@@ -205,7 +205,11 @@ struct DecodingContext {
     av_context: AvCodecContext,
     /// Converter from the current AVCodec output format to the format expected by the client.
     converter: SwConverter,
-    /// Set when
+    /// Dimensions `converter` was configured for.
+    converter_dims: (u32, u32),
+    /// Source `AVPixelFormat` `converter` was configured for.
+    converter_pix_fmt: ffmpeg::ffi::AVPixelFormat,
+    /// Set when the decoder is ready to accept CAPTURE buffers.
     accepting_output_buffers: bool,
     /// Latest `AvFrame` received from ffmpeg.
     avframe: Option<AvFrame>,
@@ -234,7 +238,19 @@ impl DecodingContext {
             b.build()
         })?;
 
-        let converter = Self::create_converter_from_context(&av_context, output_format)?;
+        let (converter_dims, converter_pix_fmt) = {
+            let avcontext = av_context.as_ref();
+            (
+                (avcontext.width as u32, avcontext.height as u32),
+                avcontext.pix_fmt,
+            )
+        };
+        let converter = Self::create_converter(
+            converter_dims.0,
+            converter_dims.1,
+            converter_pix_fmt,
+            output_format,
+        )?;
 
         Ok(DecodingContext {
             jobs: Default::default(),
@@ -242,40 +258,45 @@ impl DecodingContext {
             // We accept CAPTURE buffers tentatively, as the client might know the stream format.
             accepting_output_buffers: true,
             converter,
+            converter_dims,
+            converter_pix_fmt,
             avframe: None,
             drain_state: DrainState::None,
         })
     }
 
-    fn create_converter_from_context(
-        av_context: &AvCodecContext,
+    fn create_converter(
+        width: u32,
+        height: u32,
+        src_pix_fmt: ffmpeg::ffi::AVPixelFormat,
         output_format: CaptureFormat,
     ) -> Result<SwConverter, SwConverterCreationError> {
-        let avcontext = av_context.as_ref();
         let dst_pix_fmt: AvPixelFormat = output_format.into();
         log::info!(
             "creating SW converter from {}x{} {} to {:?}",
-            avcontext.width,
-            avcontext.height,
-            avcontext.pix_fmt,
+            width,
+            height,
+            src_pix_fmt,
             dst_pix_fmt
         );
 
-        SwConverter::new(
-            avcontext.width as usize,
-            avcontext.height as usize,
-            avcontext.pix_fmt,
-            dst_pix_fmt.0,
-        )
+        SwConverter::new(width as usize, height as usize, src_pix_fmt, dst_pix_fmt.0)
     }
 
-    /// Recreate the frame converter for this context. This should be called whenever the stream
-    /// format changes.
-    fn update_converter(
+    /// Recreate the frame converter whenever the decoded frame's dimensions or pixel format
+    /// changed (for example 10-bit `YUV420P10LE` or full-range `YUVJ420P` at the same coded size).
+    fn ensure_converter(
         &mut self,
+        width: u32,
+        height: u32,
+        src_pix_fmt: ffmpeg::ffi::AVPixelFormat,
         output_format: CaptureFormat,
     ) -> Result<(), SwConverterCreationError> {
-        self.converter = Self::create_converter_from_context(&self.av_context, output_format)?;
+        if self.converter_dims != (width, height) || self.converter_pix_fmt != src_pix_fmt {
+            self.converter = Self::create_converter(width, height, src_pix_fmt, output_format)?;
+            self.converter_dims = (width, height);
+            self.converter_pix_fmt = src_pix_fmt;
+        }
 
         Ok(())
     }
@@ -471,6 +492,15 @@ impl FfmpegDecoderSession {
                     visible_height,
                 );
 
+                // Ensure the SW converter matches the decoded frame's actual size and pixel format
+                // (e.g. 10-bit YUV420P10LE or full-range YUVJ420P even when coded_size matches).
+                context.ensure_converter(
+                    new_coded_size.0,
+                    new_coded_size.1,
+                    avframe.format,
+                    self.output_format,
+                )?;
+
                 if new_coded_size != self.stream_params.coded_size
                     || new_visible_rect != self.stream_params.visible_rect
                 {
@@ -482,8 +512,6 @@ impl FfmpegDecoderSession {
                     self.stream_params.coded_size = new_coded_size;
                     self.stream_params.visible_rect = new_visible_rect;
                     self.coded_size = new_coded_size;
-
-                    context.update_converter(self.output_format)?;
 
                     // TODO: change decoding state to awaiting buffers and reject output buffers
                     // until the format has been confirmed somehow? IOW we need the decoder to

@@ -66,13 +66,21 @@ impl SwConverter {
         src_pix_format: ffi::AVPixelFormat,
         dst_pix_format: ffi::AVPixelFormat,
     ) -> Result<Self, SwConverterCreationError> {
+        // Treat deprecated full-range YUVJ420P identically to YUV420P so libswscale performs a
+        // bit-exact plane copy / UV interleave into NV12 instead of compressing full-range luma.
+        let sws_src_pix_format = if src_pix_format == ffi::AVPixelFormat_AV_PIX_FMT_YUVJ420P {
+            ffi::AVPixelFormat_AV_PIX_FMT_YUV420P
+        } else {
+            src_pix_format
+        };
+
         // SAFETY:
         // Safe because we don't pass any non-null pointer to this function.
         let sws_context = unsafe {
             ffi::sws_getContext(
                 width as i32,
                 height as i32,
-                src_pix_format,
+                sws_src_pix_format,
                 width as i32,
                 height as i32,
                 dst_pix_format,

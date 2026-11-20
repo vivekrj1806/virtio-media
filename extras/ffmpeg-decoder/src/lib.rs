@@ -364,6 +364,9 @@ pub struct FfmpegDecoderSession {
     /// decoded stream matches the initial default `stream_params` (e.g. uncropped `320x240`).
     initial_format_emitted: bool,
 
+    /// Set if `drain()` was requested before any input buffer initialized `context`.
+    pending_empty_drain: bool,
+
     /// FIFO of output frames we can decode into.
     available_output_frames: VecDeque<AvailableOutputFrame>,
 
@@ -707,6 +710,38 @@ impl FfmpegDecoderSession {
         Ok(true)
     }
 
+    /// If `drain()` was requested before any input initialized `context`, signal an empty
+    /// `LAST` frame as soon as an output buffer is available.
+    fn try_complete_empty_drain(&mut self) -> Result<bool, Errno> {
+        if !self.pending_empty_drain {
+            return Ok(false);
+        }
+
+        let Some(output_frame) = self.available_output_frames.pop_front() else {
+            return Ok(false);
+        };
+
+        log::debug!("sending frame with LAST flag to signal end of empty drain");
+        if let Err(e) = self
+            .events
+            .queue_event(VideoDecoderBackendEvent::FrameCompleted {
+                buffer_id: output_frame.index,
+                timestamp: bindings::timeval {
+                    tv_sec: 0,
+                    tv_usec: 0,
+                },
+                bytes_used: vec![],
+                is_last: true,
+            })
+        {
+            self.available_output_frames.push_front(output_frame);
+            return Err(e);
+        }
+
+        self.pending_empty_drain = false;
+        Ok(true)
+    }
+
     /// Try to make progress with decoding.
     fn try_decode(&mut self) -> Result<(), TryDecodeError> {
         if self.context.is_none() {
@@ -754,6 +789,13 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
                 self.context.get_or_insert(context)
             }
         };
+
+        // Preserve any pending empty drain that arrived before the first input by enqueuing it
+        // ahead of this packet so the empty LAST marker is not silently lost.
+        if self.pending_empty_drain {
+            self.pending_empty_drain = false;
+            context.jobs.push_back(FfmpegDecoderJob::Drain);
+        }
 
         #[allow(clippy::unnecessary_cast)]
         let timestamp =
@@ -808,7 +850,14 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
             .push_back(AvailableOutputFrame { index, planes });
 
         // Once the CAPTURE buffer has been accepted into `available_output_frames`, do not fail
-        // QBUF if asynchronous decode progression reports an error — log and return Ok(()).
+        // QBUF if asynchronous decode/drain progression reports an error — log and return Ok(()).
+        if self.context.is_none() {
+            if let Err(e) = self.try_complete_empty_drain() {
+                log::warn!("while completing empty drain on CAPTURE QBUF: {}", e);
+            }
+            return Ok(());
+        }
+
         if let Err(e) = self.try_decode() {
             log::warn!("while outputting buffered frame: {:#}", e);
         }
@@ -818,9 +867,13 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
     fn drain(&mut self) -> IoctlResult<()> {
         let context = match &mut self.context {
             Some(context) => context,
-            // If the decoder is not ready, the drain command should succeed but no action shall be
-            // taken.
-            None => return Ok(()),
+            // If no input has been decoded yet, emit an empty LAST frame once an output buffer
+            // is available so empty-stream EOS sequences complete cleanly.
+            None => {
+                self.pending_empty_drain = true;
+                self.try_complete_empty_drain().map_err(|_| libc::EIO)?;
+                return Ok(());
+            }
         };
 
         log::debug!("enqueuing drain request");
@@ -879,6 +932,7 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
                     context.drain_state = DrainState::None;
                     context.av_context.reset();
                 }
+                self.pending_empty_drain = false;
                 self.events.retain(|event| {
                     !matches!(event, VideoDecoderBackendEvent::InputBufferDone { .. })
                 });
@@ -976,6 +1030,7 @@ impl VideoDecoderBackend for FfmpegDecoder {
                 .unwrap_or(CaptureFormat::NV12),
             context: None,
             initial_format_emitted: false,
+            pending_empty_drain: false,
             coded_size: DEFAULT_CODED_SIZE,
             stream_params: StreamParams {
                 min_output_buffers: 4,

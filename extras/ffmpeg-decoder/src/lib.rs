@@ -251,9 +251,11 @@ impl DecodingContext {
         codec: AvCodec,
         output_format: CaptureFormat,
         coded_size: (u32, u32),
+        thread_count: u32,
     ) -> Result<Self, NewDecodingContextError> {
         let av_context = codec.build_decoder().and_then(|mut b| {
             b.set_initial_format(coded_size, AV_PIXEL_FORMAT_YUV420P);
+            b.set_thread_count(thread_count);
             b.set_apply_cropping(false);
             b.build()
         })?;
@@ -372,6 +374,9 @@ pub struct FfmpegDecoderSession {
 
     /// Initialize once the input codec has been determined.
     context: Option<DecodingContext>,
+
+    /// Number of libavcodec decoding threads configured for this session.
+    thread_count: u32,
 
     /// Set once the initial `StreamFormatChanged` event has been emitted for the decoded stream.
     /// Ensures V4L2 clients always receive the initial resolution-change event even when the
@@ -811,9 +816,13 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
             None => {
                 let codec = self.input_format.1;
 
-                let context =
-                    DecodingContext::new(codec, self.output_format, self.stream_params.coded_size)
-                        .map_err(|_| libc::ENODEV)?;
+                let context = DecodingContext::new(
+                    codec,
+                    self.output_format,
+                    self.stream_params.coded_size,
+                    self.thread_count,
+                )
+                .map_err(|_| libc::ENODEV)?;
 
                 let avcontext = context.av_context.as_ref();
                 log::info!(
@@ -989,12 +998,27 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
 
 pub struct FfmpegDecoder {
     codecs: BTreeMap<OutputFormat, AvCodec>,
+    thread_count: u32,
 }
 
 impl FfmpegDecoder {
-    /// Create a new ffmpeg decoder backend instance.
+    /// Create a new single-threaded ffmpeg decoder backend instance.
+    ///
+    /// Defaults to `1` thread so libavcodec does not buffer multiple frames in flight before
+    /// emitting the initial `StreamFormatChanged` event, keeping standard 1-in-1-out V4L2 clients
+    /// from stalling. Call [`Self::with_thread_count`] to opt into multi-threaded decoding.
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
+        Self::with_thread_count(1)
+    }
+
+    /// Create a new ffmpeg decoder backend instance with an explicit libavcodec thread count.
+    ///
+    /// Values are clamped to at least `1`. Setting `thread_count > 1` enables libavcodec
+    /// frame-level multithreading, which improves throughput at the cost of buffering up to
+    /// `thread_count - 1` frames in flight before the first frame (and initial
+    /// `StreamFormatChanged` event) is produced.
+    pub fn with_thread_count(thread_count: u32) -> Self {
         // Find all the decoders supported by libav and store them.
         let codecs = AvCodecIterator::new()
             .filter_map(|codec| {
@@ -1027,7 +1051,10 @@ impl FfmpegDecoder {
             })
             .collect();
 
-        Self { codecs }
+        Self {
+            codecs,
+            thread_count: thread_count.max(1),
+        }
     }
 }
 
@@ -1070,6 +1097,7 @@ impl VideoDecoderBackend for FfmpegDecoder {
                 .next()
                 .unwrap_or(CaptureFormat::NV12),
             context: None,
+            thread_count: self.thread_count,
             initial_format_emitted: false,
             pending_empty_drain: false,
             num_output_buffers: 0,

@@ -203,6 +203,15 @@ impl DecoderContextBuilder {
         context.pix_fmt = pix_fmt.0;
     }
 
+    /// Set the number of decoding threads for the context (`1` for single-threaded decoding,
+    /// `> 1` for explicit thread count, or `0` for libavcodec auto-detection).
+    pub fn set_thread_count(&mut self, thread_count: u32) {
+        // SAFETY:
+        // Safe because self.context.0 is a pointer to a live AVCodecContext allocation.
+        let context = unsafe { &mut *(self.context.0) };
+        context.thread_count = thread_count.min(c_int::MAX as u32) as c_int;
+    }
+
     /// Control whether libavcodec applies bitstream cropping internally.
     ///
     /// Setting this to `false` preserves coded dimensions on decoded frames and populates

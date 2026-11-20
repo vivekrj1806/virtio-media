@@ -53,6 +53,11 @@ impl Drop for SwConverter {
 pub enum SwConverterCreationError {
     #[error("sws_getContext returned NULL")]
     CreationFailure,
+    #[error("source format {src} is not layout-compatible with sws format {sws}")]
+    IncompatibleSourceFormat {
+        src: ffi::AVPixelFormat,
+        sws: ffi::AVPixelFormat,
+    },
 }
 
 impl SwConverter {
@@ -66,13 +71,44 @@ impl SwConverter {
         src_pix_format: ffi::AVPixelFormat,
         dst_pix_format: ffi::AVPixelFormat,
     ) -> Result<Self, SwConverterCreationError> {
+        Self::new_with_sws_src_format(
+            width,
+            height,
+            src_pix_format,
+            src_pix_format,
+            dst_pix_format,
+        )
+    }
+
+    /// Like [`SwConverter::new`], but configures `libswscale` with `sws_src_pix_format` while
+    /// validating incoming source frames against `src_pix_format`.
+    ///
+    /// Only allows identical formats or layout-identical deprecated full-range aliases (currently
+    /// `AV_PIX_FMT_YUVJ420P` -> `AV_PIX_FMT_YUV420P`) so `libswscale` cannot read out of bounds
+    /// or dereference missing planes on mismatched formats.
+    pub(crate) fn new_with_sws_src_format(
+        width: usize,
+        height: usize,
+        src_pix_format: ffi::AVPixelFormat,
+        sws_src_pix_format: ffi::AVPixelFormat,
+        dst_pix_format: ffi::AVPixelFormat,
+    ) -> Result<Self, SwConverterCreationError> {
+        let is_compatible = src_pix_format == sws_src_pix_format
+            || (src_pix_format == ffi::AVPixelFormat_AV_PIX_FMT_YUVJ420P
+                && sws_src_pix_format == ffi::AVPixelFormat_AV_PIX_FMT_YUV420P);
+        if !is_compatible {
+            return Err(SwConverterCreationError::IncompatibleSourceFormat {
+                src: src_pix_format,
+                sws: sws_src_pix_format,
+            });
+        }
         // SAFETY:
         // Safe because we don't pass any non-null pointer to this function.
         let sws_context = unsafe {
             ffi::sws_getContext(
                 width as i32,
                 height as i32,
-                src_pix_format,
+                sws_src_pix_format,
                 width as i32,
                 height as i32,
                 dst_pix_format,

@@ -220,8 +220,9 @@ impl DecodingContext {
         output_format: CaptureFormat,
         coded_size: (u32, u32),
     ) -> Result<Self, NewDecodingContextError> {
-        let av_context = codec.build_decoder().and_then(|b| {
+        let av_context = codec.build_decoder().and_then(|mut b| {
             b.set_initial_format(coded_size, AV_PIXEL_FORMAT_YUV420P);
+            b.set_apply_cropping(false);
             b.build()
         })?;
 
@@ -440,14 +441,20 @@ impl FfmpegDecoderSession {
 
         match context.av_context.try_receive_frame(&mut avframe) {
             Ok(TryReceiveResult::Received) => {
-                // Now check whether the resolution of the stream has changed.
+                // Now check whether the resolution or visible crop of the stream has changed.
+                // In FFmpeg's AVFrame, crop_* are the number of pixels to discard from each edge.
                 let new_coded_size = (avframe.width as u32, avframe.height as u32);
-                // TODO: incorrect! We need to discard these values.
+                let visible_width = (avframe.width.max(0) as usize)
+                    .saturating_sub(avframe.crop_left.saturating_add(avframe.crop_right))
+                    as u32;
+                let visible_height = (avframe.height.max(0) as usize)
+                    .saturating_sub(avframe.crop_top.saturating_add(avframe.crop_bottom))
+                    as u32;
                 let new_visible_rect = v4l2r::Rect::new(
                     avframe.crop_left as i32,
                     avframe.crop_top as i32,
-                    (avframe.crop_right - avframe.crop_left) as u32,
-                    (avframe.crop_bottom - avframe.crop_top) as u32,
+                    visible_width,
+                    visible_height,
                 );
 
                 if new_coded_size != self.stream_params.coded_size

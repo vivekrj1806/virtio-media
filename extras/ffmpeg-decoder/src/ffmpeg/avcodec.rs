@@ -203,6 +203,18 @@ impl DecoderContextBuilder {
         context.pix_fmt = pix_fmt.0;
     }
 
+    /// Control whether libavcodec applies bitstream cropping internally.
+    ///
+    /// Setting this to `false` preserves coded dimensions on decoded frames and populates
+    /// `AVFrame.crop_{top,bottom,left,right}` with exact pixel offsets without truncating
+    /// `crop_left` down to CPU SIMD alignment.
+    pub fn set_apply_cropping(&mut self, apply_cropping: bool) {
+        // SAFETY:
+        // Safe because self.context.0 is a pointer to a live AVCodecContext allocation.
+        let context = unsafe { &mut *(self.context.0) };
+        context.apply_cropping = if apply_cropping { 1 } else { 0 };
+    }
+
     /// Build a decoder AvCodecContext from the configured options.
     pub fn build(mut self) -> Result<AvCodecContext, AvCodecOpenError> {
         self.context.init(self.codec)?;

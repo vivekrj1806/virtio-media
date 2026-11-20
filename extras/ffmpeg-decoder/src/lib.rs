@@ -110,6 +110,9 @@ pub enum OutputFormat {
     HEVC = PixelFormat::from_fourcc(b"HEVC").to_u32(),
 }
 
+const MIN_CODED_DIMENSION: u32 = 2;
+const MAX_CODED_DIMENSION: u32 = 4096;
+
 impl OutputFormat {
     fn into_v4l2_pix_format(self, coded_size: (u32, u32)) -> bindings::v4l2_pix_format_mplane {
         // TODO: use `coded_size` to infer a reasonable size?
@@ -299,9 +302,7 @@ pub struct FfmpegDecoderSession {
     output_format: CaptureFormat,
     /// Coded size set for CAPTURE buffers. Can be larger than the one reported in `stream_params`.
     coded_size: (u32, u32),
-    /// TODO: actually we should be able to change the stream's coded size by setting the OUTPUT
-    /// resolution. This would adjust the CAPTURE resolution too, and trigger a DRC event if the
-    /// format is not large enough when the next input buffer is submitted.
+    /// Current stream parameters (initially from `S_FMT(OUTPUT)` or default, updated on DRC).
     stream_params: StreamParams,
 
     /// Initialize once the input codec has been determined.
@@ -989,11 +990,11 @@ impl VideoDecoderBackend for FfmpegDecoder {
         let _ = CaptureFormat::n(pixel_format)?;
 
         Some(bindings::v4l2_frmsize_stepwise {
-            min_width: 32,
-            max_width: 4096,
+            min_width: MIN_CODED_DIMENSION,
+            max_width: MAX_CODED_DIMENSION,
             step_width: 1,
-            min_height: 32,
-            max_height: 4096,
+            min_height: MIN_CODED_DIMENSION,
+            max_height: MAX_CODED_DIMENSION,
             step_height: 1,
         })
     }
@@ -1009,8 +1010,21 @@ impl VideoDecoderBackend for FfmpegDecoder {
             QueueDirection::Output => {
                 let pixelformat = OutputFormat::n(format.pixelformat().to_u32())
                     .unwrap_or(session.input_format.0);
+                let requested_size = format.size();
+                let coded_size = if requested_size.0 > 0 && requested_size.1 > 0 {
+                    (
+                        requested_size
+                            .0
+                            .clamp(MIN_CODED_DIMENSION, MAX_CODED_DIMENSION),
+                        requested_size
+                            .1
+                            .clamp(MIN_CODED_DIMENSION, MAX_CODED_DIMENSION),
+                    )
+                } else {
+                    session.stream_params.coded_size
+                };
 
-                pixelformat.into_v4l2_pix_format(session.stream_params.coded_size)
+                pixelformat.into_v4l2_pix_format(coded_size)
             }
             QueueDirection::Capture => {
                 let pixelformat = CaptureFormat::n(format.pixelformat().to_u32())
@@ -1031,16 +1045,23 @@ impl VideoDecoderBackend for FfmpegDecoder {
     ) {
         match direction {
             QueueDirection::Output => {
-                let format = match OutputFormat::n(format.pixelformat().to_u32()) {
+                let output_format = match OutputFormat::n(format.pixelformat().to_u32()) {
                     Some(format) => format,
                     None => return,
                 };
-                let avcodec = match self.codecs.get(&format).copied() {
+                let avcodec = match self.codecs.get(&output_format).copied() {
                     Some(codec) => codec,
                     None => return,
                 };
 
-                session.input_format = (format, avcodec);
+                session.input_format = (output_format, avcodec);
+
+                let size = format.size();
+                if size.0 > 0 && size.1 > 0 {
+                    session.stream_params.coded_size = size;
+                    session.coded_size = size;
+                    session.stream_params.visible_rect = Rect::new(0, 0, size.0, size.1);
+                }
             }
             QueueDirection::Capture => {
                 session.output_format = match CaptureFormat::n(format.pixelformat().to_u32()) {

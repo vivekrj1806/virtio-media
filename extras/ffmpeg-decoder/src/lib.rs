@@ -376,6 +376,9 @@ impl FfmpegDecoderSession {
     /// input at the moment.
     fn try_send_input_job(&mut self) -> Result<bool, TrySendInputError> {
         let context = self.context.as_mut().ok_or(TrySendInputError::NoContext)?;
+        if context.drain_state != DrainState::None {
+            return Ok(false);
+        }
 
         let next_job = match context.jobs.pop_front() {
             None => return Ok(false),
@@ -499,6 +502,10 @@ impl FfmpegDecoderSession {
                     match context.av_context.flush_decoder() {
                         // Call ourselves again so we can process the flush.
                         Ok(()) => self.try_receive_frame(),
+                        Err(AvError(AVERROR_EOF)) => {
+                            context.drain_state = DrainState::AwaitingFinalFrame;
+                            Ok(true)
+                        }
                         Err(_) => {
                             context.drain_state = DrainState::None;
                             Err(TryReceiveFrameError::DrainFailed)
@@ -551,6 +558,9 @@ impl FfmpegDecoderSession {
 
             log::debug!("sending frame with LAST flag to signal end of drain");
             context.drain_state = DrainState::None;
+            // Reset libavcodec out of EOF state so subsequent packets after V4L2_DEC_CMD_START
+            // are accepted without requiring STREAMOFF(OUTPUT).
+            context.av_context.reset();
 
             self.events
                 .queue_event(VideoDecoderBackendEvent::FrameCompleted {
@@ -787,10 +797,24 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
     }
 
     fn streaming_state(&mut self, direction: QueueDirection, streaming: bool) {
-        if direction == QueueDirection::Capture && streaming {
-            if let Some(context) = &mut self.context {
-                context.accepting_output_buffers = true;
+        match (direction, streaming) {
+            (QueueDirection::Output, false) => {
+                if let Some(context) = &mut self.context {
+                    context.jobs.clear();
+                    context.avframe = None;
+                    context.drain_state = DrainState::None;
+                    context.av_context.reset();
+                }
+                self.events.retain(|event| {
+                    !matches!(event, VideoDecoderBackendEvent::InputBufferDone { .. })
+                });
             }
+            (QueueDirection::Capture, true) => {
+                if let Some(context) = &mut self.context {
+                    context.accepting_output_buffers = true;
+                }
+            }
+            _ => {}
         }
     }
 }

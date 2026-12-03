@@ -162,15 +162,30 @@ impl From<CaptureFormat> for AvPixelFormat {
 }
 
 impl CaptureFormat {
+    /// Returns the shared byte stride for `CaptureFormat::NV12`.
+    ///
+    /// For odd widths (e.g. 175), NV12's luma plane needs `width` bytes per row while the
+    /// interleaved UV chroma plane needs `((width + 1) / 2) * 2` bytes per row. Taking the max
+    /// across both planes ensures `bytesperline`, `sizeimage`, `AvFrameBuilder::build_owned`, and
+    /// guest consumers all agree on a single stride that fits both planes.
+    fn nv12_stride(width: u32) -> usize {
+        let av_format = AvPixelFormat::from(CaptureFormat::NV12);
+        av_format
+            .line_size(width, 0)
+            .max(av_format.line_size(width, 1))
+    }
+
     fn output_layout(
         self,
         coded_size: (u32, u32),
     ) -> (AvPixelFormat, [usize; 2], Vec<usize>, usize) {
         let av_format = AvPixelFormat::from(self);
-        let strides = [
-            av_format.line_size(coded_size.0, 0),
-            av_format.line_size(coded_size.0, 1),
-        ];
+        let strides = match self {
+            CaptureFormat::NV12 => {
+                let stride = Self::nv12_stride(coded_size.0);
+                [stride, stride]
+            }
+        };
         let bytes_used = av_format.plane_sizes(
             // TODO: this works for NV12, but not for other formats...
             [strides[0] as u32, strides[1] as u32],

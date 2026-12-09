@@ -862,6 +862,20 @@ impl<'a> AvPacket<'a> {
             _buffer_data: PhantomData,
         }
     }
+
+    /// Create a new AvPacket that owns `av_buffer` while reporting `size` payload bytes.
+    ///
+    /// Allows callers to allocate trailing `AV_INPUT_BUFFER_PADDING_SIZE` zero bytes past
+    /// `packet.size` as required by libavcodec's `AVPacket` contract.
+    pub fn new_owned_with_size(pts: i64, mut av_buffer: AvBuffer, size: usize) -> Option<Self> {
+        if size > av_buffer.as_mut_slice().len() {
+            return None;
+        }
+        let size = i32::try_from(size).ok()?;
+        let mut packet = Self::new_owned(pts, av_buffer);
+        packet.packet.size = size;
+        Some(packet)
+    }
 }
 
 /// An owned AVFrame, i.e. one decoded frame from libavcodec that can be converted into a

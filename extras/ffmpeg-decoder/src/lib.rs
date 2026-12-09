@@ -820,9 +820,14 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
             return Err(libc::EINVAL);
         }
 
-        let mut input_data = vec![0u8; bytes_used as usize];
+        // Allocate `AV_INPUT_BUFFER_PADDING_SIZE` trailing zero bytes as required by FFmpeg's
+        // `AVPacket.data` contract so optimized bitstream readers never over-read heap memory.
+        let payload_len = bytes_used as usize;
+        let padding = ffmpeg::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize;
+        let mut input_data = vec![0u8; payload_len + padding];
         f.seek(SeekFrom::Start(0)).map_err(|_| libc::EIO)?;
-        f.read_exact(&mut input_data).map_err(|_| libc::EIO)?;
+        f.read_exact(&mut input_data[..payload_len])
+            .map_err(|_| libc::EIO)?;
         // The input format is decided at the time the first input buffer is queued, so this is
         // when we create our context.
         // Ensure we are in decoding state, and switch to it if we aren't.
@@ -865,7 +870,8 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
             (timestamp.tv_sec as i64).wrapping_mul(1_000_000) + (timestamp.tv_usec as i64);
 
         let avbuffer = AvBuffer::new(input_data).ok_or(libc::ENOMEM)?;
-        let avpacket = AvPacket::new_owned(timestamp, avbuffer);
+        let avpacket =
+            AvPacket::new_owned_with_size(timestamp, avbuffer, payload_len).ok_or(libc::EINVAL)?;
 
         context.jobs.push_back(FfmpegDecoderJob::Decode {
             packet: avpacket,

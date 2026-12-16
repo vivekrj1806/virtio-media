@@ -7,7 +7,16 @@ use std::path::PathBuf;
 
 use pkg_config::Config;
 
+fn has_libavcodec_supported_config(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let major: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor) >= (61, 13)
+}
+
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(ffmpeg_has_supported_config)");
+
     let mut include_paths = HashSet::new();
     // Skip building dependencies when generating documents.
     if std::env::var("CARGO_DOC").is_ok() {
@@ -25,13 +34,16 @@ fn main() {
     }
 
     // Match all ffmpeg 6.0+ versions.
-    include_paths.extend(
-        Config::new()
-            .atleast_version("60")
-            .probe("libavcodec")
-            .unwrap()
-            .include_paths,
-    );
+    let libavcodec = Config::new()
+        .atleast_version("60")
+        .probe("libavcodec")
+        .unwrap();
+    // `avcodec_get_supported_config()` was introduced in libavcodec 61.13 (FFmpeg 7.1),
+    // deprecating `AVCodec::pix_fmts` (removed in libavcodec 63 / FFmpeg 9).
+    if has_libavcodec_supported_config(&libavcodec.version) {
+        println!("cargo::rustc-cfg=ffmpeg_has_supported_config");
+    }
+    include_paths.extend(libavcodec.include_paths);
     include_paths.extend(
         Config::new()
             .atleast_version("58")

@@ -122,7 +122,35 @@ impl AvCodec {
     /// For a decoder, the returned array will likely be empty. This means that ffmpeg's native
     /// pixel format (YUV420) will be used.
     pub fn pixel_format_iter(&self) -> AvPixelFormatIterator {
-        AvPixelFormatIterator(self.0.pix_fmts)
+        #[cfg(ffmpeg_has_supported_config)]
+        {
+            let mut out_configs: *const std::os::raw::c_void = std::ptr::null();
+            let mut num_configs: std::os::raw::c_int = 0;
+            // SAFETY: `self.0` is a valid static `AVCodec` pointer; `out_configs` and
+            // `num_configs` are valid out-pointers. When successful, FFmpeg sets `out_configs` to
+            // either NULL or a static `AV_PIX_FMT_NONE`-terminated array of `AVPixelFormat`.
+            #[allow(clippy::undocumented_unsafe_blocks)]
+            let ret = unsafe {
+                ffi::avcodec_get_supported_config(
+                    std::ptr::null(),
+                    self.0,
+                    ffi::AVCodecConfig_AV_CODEC_CONFIG_PIX_FORMAT,
+                    0,
+                    &mut out_configs,
+                    &mut num_configs,
+                )
+            };
+            let ptr = if ret >= 0 {
+                out_configs as *const ffi::AVPixelFormat
+            } else {
+                std::ptr::null()
+            };
+            AvPixelFormatIterator(ptr)
+        }
+        #[cfg(not(ffmpeg_has_supported_config))]
+        {
+            AvPixelFormatIterator(self.0.pix_fmts)
+        }
     }
 
     /// Get a builder for a encoder [`AvCodecContext`] using this codec.

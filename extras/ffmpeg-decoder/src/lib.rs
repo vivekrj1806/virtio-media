@@ -148,19 +148,33 @@ impl From<CaptureFormat> for AvPixelFormat {
 }
 
 impl CaptureFormat {
+    fn output_layout(
+        self,
+        coded_size: (u32, u32),
+    ) -> (AvPixelFormat, [usize; 2], Vec<usize>, usize) {
+        let av_format = AvPixelFormat::from(self);
+        let strides = [
+            av_format.line_size(coded_size.0, 0),
+            av_format.line_size(coded_size.0, 1),
+        ];
+        let bytes_used = av_format.plane_sizes(
+            // TODO: this works for NV12, but not for other formats...
+            [strides[0] as u32, strides[1] as u32],
+            coded_size.1,
+        );
+        let total_bytes_used: usize = bytes_used.iter().sum();
+        (av_format, strides, bytes_used, total_bytes_used)
+    }
+
     fn into_v4l2_pix_format(self, coded_size: (u32, u32)) -> bindings::v4l2_pix_format_mplane {
         let mut plane_fmt: BufferPlanesFmt = Default::default();
-        let av_format = AvPixelFormat::from(self);
 
         let num_planes = match self {
             CaptureFormat::NV12 => {
+                let (_, strides, _, total_bytes_used) = self.output_layout(coded_size);
                 let plane = &mut plane_fmt[0];
-                let line_size = av_format.line_size(coded_size.0, 0) as u32;
-                plane.bytesperline = line_size;
-                plane.sizeimage = av_format
-                    .plane_sizes([line_size, line_size], coded_size.1)
-                    .into_iter()
-                    .sum::<usize>() as u32;
+                plane.bytesperline = strides[0] as u32;
+                plane.sizeimage = total_bytes_used as u32;
                 1
             }
         };
@@ -529,9 +543,8 @@ impl FfmpegDecoderSession {
             .context
             .as_mut()
             .ok_or(TryOutputFrameError::NoContext)?;
-        let mut output_frame = match self.available_output_frames.pop_front() {
-            Some(output_frame) => output_frame,
-            None => return Ok(false),
+        let Some(buffer_id) = self.available_output_frames.front().map(|f| f.index) else {
+            return Ok(false);
         };
 
         // Special case: if we are at the end of draining, send an empty frame with the LAST flag
@@ -539,16 +552,16 @@ impl FfmpegDecoderSession {
         if context.drain_state == DrainState::AwaitingFinalFrame {
             // ... but only if all the pending frames have been outputted.
             if context.avframe.is_some() {
-                self.available_output_frames.push_front(output_frame);
                 return Ok(false);
             }
 
             log::debug!("sending frame with LAST flag to signal end of drain");
+            self.available_output_frames.pop_front();
             context.drain_state = DrainState::None;
 
             self.events
                 .queue_event(VideoDecoderBackendEvent::FrameCompleted {
-                    buffer_id: output_frame.index,
+                    buffer_id,
                     timestamp: bindings::timeval {
                         tv_sec: 0,
                         tv_usec: 0,
@@ -561,20 +574,15 @@ impl FfmpegDecoderSession {
             return Ok(true);
         }
 
-        let avframe = match context.avframe.take() {
-            Some(avframe) => avframe,
-            None => {
-                self.available_output_frames.push_front(output_frame);
-                return Ok(false);
-            }
+        let DecodingContext {
+            avframe, converter, ..
+        } = context;
+        let Some(avframe_ref) = avframe.as_ref() else {
+            return Ok(false);
         };
 
-        let av_format: AvPixelFormat = self.output_format.into();
-        let bytes_used = av_format.plane_sizes(
-            // TODO: this works for NV12, but not for other formats...
-            [self.coded_size.0, self.coded_size.0],
-            self.coded_size.1,
-        );
+        let (av_format, strides, bytes_used, total_bytes_used) =
+            self.output_format.output_layout(self.coded_size);
         // Build an AvFrame for the output frame.
         // TODO: we need to handle stride, and more complex output frame formats.
         let mut dst_avframe = {
@@ -589,15 +597,16 @@ impl FfmpegDecoderSession {
                 PlaneDescriptor {
                     buffer_index: 0,
                     offset: 0,
-                    stride: av_format.line_size(self.coded_size.0, 0),
+                    stride: strides[0],
                 },
                 PlaneDescriptor {
                     buffer_index: 0,
                     offset: bytes_used[0],
-                    stride: av_format.line_size(self.coded_size.0, 1),
+                    stride: strides[1],
                 },
             ];
 
+            let mut output_frame = self.available_output_frames.pop_front().unwrap();
             let av_buffer = AvBuffer::new(output_frame.planes.remove(0))
                 .ok_or(TryOutputFrameError::NotEnoughPlanes)?;
             builder
@@ -605,21 +614,24 @@ impl FfmpegDecoderSession {
                 .map_err(TryOutputFrameError::CannotBuild)?
         };
 
-        context
-            .converter
-            .convert(&avframe, &mut dst_avframe)
-            .map_err(TryOutputFrameError::ConversionError)?;
-
         let timestamp = bindings::timeval {
-            tv_sec: avframe.pts / 1_000_000,
-            tv_usec: avframe.pts % 1_000_000,
+            tv_sec: avframe_ref.pts / 1_000_000,
+            tv_usec: avframe_ref.pts % 1_000_000,
         };
+        let convert_res = converter.convert(avframe_ref, &mut dst_avframe);
+        // Clear `avframe` unconditionally once conversion has been attempted:
+        // - on conversion failure, avoids repeatedly popping/leaking subsequent CAPTURE buffers
+        //   against the same unconvertible frame;
+        // - on success, matches `EventQueue::queue_event`'s push-before-signal semantics so a
+        //   subsequent `eventfd` error cannot re-output the same frame.
+        *avframe = None;
+        convert_res.map_err(TryOutputFrameError::ConversionError)?;
 
         self.events
             .queue_event(VideoDecoderBackendEvent::FrameCompleted {
-                buffer_id: output_frame.index,
+                buffer_id,
                 timestamp,
-                bytes_used: vec![bytes_used.iter().sum::<usize>() as u32],
+                bytes_used: vec![total_bytes_used as u32],
                 is_last: false,
             })
             .map_err(TryOutputFrameError::EventQueue)?;
@@ -709,16 +721,29 @@ impl VideoDecoderBackendSession for FfmpegDecoderSession {
             return Ok(());
         }
 
-        let planes = backing
+        let planes: Vec<_> = backing
             .fds
             .iter()
             .map(|fd| fd.mmap())
             .collect::<Result<_, _>>()
             .map_err(|_| libc::ENOMEM)?;
 
+        // Reject plane-less or undersized CAPTURE buffers at ingress so an immutable invalid
+        // buffer cannot remain stuck at `available_output_frames.front()` and wedge `try_decode()`.
+        let (_, _, _, required_size) = self.output_format.output_layout(self.coded_size);
+        let plane_len = planes.first().ok_or(libc::EINVAL)?.size();
+        if plane_len < required_size {
+            return Err(libc::EINVAL);
+        }
+
         self.available_output_frames
             .push_back(AvailableOutputFrame { index, planes });
 
+        // Once the CAPTURE buffer has been accepted into `available_output_frames`, do not fail
+        // QBUF if asynchronous decode progression reports an error — log and return Ok(()).
+        if let Err(e) = self.try_decode() {
+            log::warn!("while outputting buffered frame: {:#}", e);
+        }
         Ok(())
     }
 
